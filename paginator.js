@@ -250,6 +250,16 @@ class View {
     get document() {
         return this.#iframe.contentDocument
     }
+    // FOLIATE-PATCH(native-scrub): force WebKit to repaint columns that a
+    // programmatic scroll (scrub/snap) left blank. Same display-toggle trick
+    // used in load() above. Scroll lives on the container, not the iframe, so
+    // toggling iframe display doesn't disturb scroll position.
+    forceRepaint() {
+        const prev = this.#iframe.style.display
+        this.#iframe.style.display = 'none'
+        void this.#iframe.offsetHeight // flush layout
+        this.#iframe.style.display = prev || 'block'
+    }
     async load(src, afterLoad, beforeRender) {
         if (typeof src !== 'string') throw new Error(`${src} is not string`)
         return new Promise(resolve => {
@@ -448,6 +458,10 @@ export class Paginator extends HTMLElement {
     #scrollBounds
     #touchState
     #touchScrolled
+    // ───── FOLIATE-PATCH(trackpad-wheel): private fields ─────
+    #wheelState
+    #wheelEndTimer
+    // ───── END FOLIATE-PATCH ─────
     #lastVisibleRange
     constructor() {
         super()
@@ -464,8 +478,8 @@ export class Paginator extends HTMLElement {
             height: 100%;
         }
         #top {
-            --_gap: 7%;
-            --_margin: 48px;
+            --_gap: 5%;        /* Phase 3: reduced from 7% for tighter spread */
+            --_margin: 56px;   /* Phase 3: increased from 48px for better breathing room */
             --_max-inline-size: 720px;
             --_max-block-size: 1440px;
             --_max-column-count: 2;
@@ -568,10 +582,16 @@ export class Paginator extends HTMLElement {
         this.addEventListener('touchstart', this.#onTouchStart.bind(this), opts)
         this.addEventListener('touchmove', this.#onTouchMove.bind(this), opts)
         this.addEventListener('touchend', this.#onTouchEnd.bind(this))
+        // ───── FOLIATE-PATCH(trackpad-wheel): wheel event binding ─────
+        this.addEventListener('wheel', this.#onWheel.bind(this), opts)
+        // ───── END FOLIATE-PATCH ─────
         this.addEventListener('load', ({ detail: { doc } }) => {
             doc.addEventListener('touchstart', this.#onTouchStart.bind(this), opts)
             doc.addEventListener('touchmove', this.#onTouchMove.bind(this), opts)
             doc.addEventListener('touchend', this.#onTouchEnd.bind(this))
+            // ───── FOLIATE-PATCH(trackpad-wheel): iframe wheel binding ─────
+            doc.addEventListener('wheel', this.#onWheel.bind(this), opts)
+            // ───── END FOLIATE-PATCH ─────
         })
 
         this.addEventListener('relocate', ({ detail }) => {
@@ -862,6 +882,265 @@ export class Paginator extends HTMLElement {
                 this.snap(this.#touchState.vx, this.#touchState.vy)
         })
     }
+    // ───── FOLIATE-PATCH(trackpad-wheel): wheel pagination handlers START ─────
+    #onWheel(e) {
+        // Only handle horizontal wheel (trackpad two-finger swipe)
+        if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return
+
+        // Prevent browser back/forward navigation on horizontal swipe
+        e.preventDefault()
+
+        if (this.scrolled) return
+
+        // NOTE: Current implementation assumes LTR horizontal layout.
+        // RTL and vertical writing modes need baseOffset/eff direction adjustment.
+
+        const now = performance.now()
+        const { size, page, pages } = this
+
+        // Guard against uninitialized layout (size === 0)
+        if (!size) return
+
+        if (!this.#wheelState) {
+            // Start new gesture: anchor to current page
+            this.#wheelState = {
+                startPage: page,
+                dx: 0,
+                vx: 0,
+                lastT: now
+            }
+        }
+
+        // Accumulate deltaX
+        this.#wheelState.dx += -e.deltaX
+        const dt = now - this.#wheelState.lastT
+        if (dt > 0) {
+            this.#wheelState.vx = -e.deltaX / dt
+            this.#wheelState.lastT = now
+        }
+
+        // Apply live offset with edge resistance (like original index.html)
+        let eff = this.#wheelState.dx
+        const { startPage } = this.#wheelState
+        if ((startPage === 0 && eff > 0) || (startPage >= pages - 1 && eff < 0)) {
+            eff = this.#wheelState.dx * 0.34  // Edge damping
+        }
+
+        // Directly manipulate scroll position relative to start page
+        const element = this.#container
+        const { scrollProp } = this
+        const baseOffset = startPage * size
+        element[scrollProp] = baseOffset - eff
+
+        clearTimeout(this.#wheelEndTimer)
+        this.#wheelEndTimer = setTimeout(() => this.#onWheelEnd(), 90)
+    }
+    #onWheelEnd() {
+        if (!this.#wheelState) return
+        const state = this.#wheelState
+        this.#wheelState = null
+
+        const { size } = this
+        const { startPage, dx, vx } = state
+        const FLICK_THRESHOLD = 0.55
+
+        // Snap logic: determine target page relative to start
+        let pageDelta = Math.round(-dx / size)
+        if (pageDelta === 0) {
+            // Not far enough for distance-based snap, check velocity
+            if (Math.abs(vx) > FLICK_THRESHOLD) {
+                pageDelta = vx < 0 ? 1 : -1  // Flick direction
+            } else if (Math.abs(dx) > size * 0.18) {
+                pageDelta = dx < 0 ? 1 : -1  // Partial drag threshold
+            }
+        }
+
+        // Snap to target page (unclamped intent for cross-section detection)
+        const intent = startPage + pageDelta
+        const targetPage = Math.max(0, Math.min(this.pages - 1, intent))
+        this.#scrollToPage(targetPage, 'snap').then(() => {
+            // Only cross section if intent goes beyond bounds (not just landing on edge)
+            const dir = intent < 0 ? -1 : intent > this.pages - 1 ? 1 : null
+            if (dir) {
+                // Guard: at the book's first/last section #adjacentIndex is
+                // undefined; private #goTo has no bounds check (only public
+                // goTo does), so passing it through would crash on
+                // sections[undefined].load(). Stay snapped at the edge instead.
+                const index = this.#adjacentIndex(dir)
+                if (index != null) return this.#goTo({
+                    index,
+                    anchor: dir < 0 ? () => 1 : () => 0,
+                })
+            }
+        }).then(() => {
+            // The live scrub during the gesture leaves WebKit's column paint
+            // stale, so the snapped page can render blank. Same backstop as
+            // scrubEnd() — deferred two frames so it runs after the snap scroll
+            // is committed, not before. The clean single-scroll paths
+            // (keyboard/buttons) never scrub, so they don't need this.
+            requestAnimationFrame(() =>
+                requestAnimationFrame(() => this.#view?.forceRepaint()))
+        })
+    }
+    // ───── END FOLIATE-PATCH(trackpad-wheel) ─────
+
+    // ───── FOLIATE-PATCH(native-scrub): public scrub API for native integration ─────
+    // These methods expose the core pagination logic for native (Swift) control,
+    // bypassing browser wheel events. The math is identical to #onWheel/#onWheelEnd.
+
+    // Start a scrub gesture: anchor to current page
+    scrubBegin() {
+        if (this.scrolled) return
+        const { size } = this
+        if (!size) return
+
+        this.#wheelState = {
+            startPage: this.page,
+            dx: 0,
+            vx: 0,
+            lastT: performance.now()
+        }
+    }
+
+    // Apply live offset during scrub (called every frame from native)
+    // px: accumulated horizontal pixel offset (positive = left, negative = right)
+    scrubTo(px) {
+        if (!this.#wheelState || this.scrolled) return
+
+        const { size, pages } = this
+        const { startPage } = this.#wheelState
+
+        let eff = px
+
+        // Limit travel to one page per gesture. Hard-cap at exactly ±1 page so
+        // a momentum fling can neither slide multiple pages ("刹不住车") nor
+        // overshoot past the adjacent page into the not-yet-rendered region
+        // beyond it (which showed up as a blank next page).
+        const limit = size
+        if (eff > limit) eff = limit
+        else if (eff < -limit) eff = -limit
+
+        // Book-edge damping at first/last page (same as #onWheel).
+        if ((startPage === 0 && eff > 0) || (startPage >= pages - 1 && eff < 0)) {
+            eff = eff * 0.34
+        }
+
+        // Directly manipulate scroll position
+        const element = this.#container
+        const { scrollProp } = this
+        const baseOffset = startPage * size
+        element[scrollProp] = baseOffset - eff
+    }
+
+    // End scrub and snap to target page
+    // pageDelta: intended page offset (e.g., -1, 0, 1) computed by native from velocity/distance
+    scrubEnd(pageDelta = 0) {
+        if (!this.#wheelState) return
+
+        const state = this.#wheelState
+        this.#wheelState = null
+
+        const { startPage } = state
+
+        // Snap to target page (same logic as #onWheelEnd)
+        const intent = startPage + pageDelta
+        const targetPage = Math.max(0, Math.min(this.pages - 1, intent))
+        this.#scrollToPage(targetPage, 'snap').then(() => {
+            // Cross section if intent goes beyond bounds
+            const dir = intent < 0 ? -1 : intent > this.pages - 1 ? 1 : null
+            if (dir) {
+                const index = this.#adjacentIndex(dir)
+                if (index != null) return this.#goTo({
+                    index,
+                    anchor: dir < 0 ? () => 1 : () => 0,
+                })
+            }
+        }).then(() => {
+            // The live scrub leaves WebKit in fast-scroll (tiled) mode, so the
+            // snapped column can stay blank until the next rasterization pass.
+            // forceRepaint() fixes it, but ONLY after the snap scroll has been
+            // committed and painted — running it in this microtask repaints the
+            // pre-scroll state and the blank returns. Defer two frames so the
+            // scroll is fully committed first.
+            requestAnimationFrame(() =>
+                requestAnimationFrame(() => this.#view?.forceRepaint()))
+        })
+    }
+
+    // Jump to target page immediately + confirm rendering (for snapshot pagination)
+    // Returns a Promise that resolves when the target page has been painted.
+    // This allows native Swift to:
+    //   1. Cover the viewport with a static snapshot
+    //   2. Call jumpToPage(target)
+    //   3. await the Promise (page is now rendered)
+    //   4. Animate the snapshot away, revealing the rendered target page
+    // Jump to `page` and resolve once WebKit has actually painted it.
+    // `from` is the page the gesture started on (the scrub's anchor). It matters
+    // because after a scrub `scrollLeft` is usually ALREADY at the target offset,
+    // so a direct `#scrollToPage(target)` hits the `element[scrollProp] === offset`
+    // early-return in #scrollTo — zero delta, zero scroll-paint, and the column
+    // the scrub left un-rasterized stays blank. (forceRepaint can't help: it
+    // re-runs layout, not rasterization.)
+    //
+    // Fix: replicate the click/keyboard path, which never blanks because it always
+    // scrolls a real delta from a stationary, painted page. We first restore
+    // scrollLeft to `from` (a known-painted neighbor), then on the next frame
+    // scroll to the target — a genuine delta that drives WebKit's scroll-paint.
+    // The native snapshot overlay hides the intermediate frame.
+    jumpToPage(page, from) {
+        const p = Math.max(0, Math.min(this.pages - 1, page))
+        if (from != null && from !== p) {
+            const el = this.#container
+            const prop = this.scrollProp
+            el[prop] = this.size * (this.#rtl ? -from : from)  // back to painted origin
+            return new Promise(resolve =>
+                requestAnimationFrame(() => {
+                    this.#scrollToPage(p, 'page')  // real delta → WebKit paints target
+                    requestAnimationFrame(() =>
+                        requestAnimationFrame(() => resolve(this.page)))
+                }))
+        }
+        // No scrub origin (e.g. ⌘J from a standstill): a plain jump already has a
+        // real delta, so the normal path paints fine.
+        this.#scrollToPage(p, 'page')
+        return new Promise(resolve =>
+            requestAnimationFrame(() =>
+                requestAnimationFrame(() => resolve(this.page))))
+    }
+
+    // Commit a scrub gesture as a real page turn, resolving once painted.
+    // `dir`: +1 next, -1 prev. Unlike jumpToPage (which only scrolls within the
+    // current section's column strip and so CANNOT cross section boundaries —
+    // the cause of blank turns in front matter / at chapter edges), this routes
+    // through next()/prev(), the same path click/keyboard use: it loads the
+    // adjacent section when needed and renders it fresh, so it never blanks.
+    //
+    // We first restore scrollLeft to the gesture's TRUE origin (#wheelState
+    // .startPage, not the scrub-contaminated getState page), then turn — giving
+    // next()/prev() a clean, stationary starting point exactly like a click.
+    // The native snapshot overlay hides the restore + turn.
+    commitTurn(dir) {
+        const start = this.#wheelState ? this.#wheelState.startPage : this.page
+        this.#wheelState = null
+        this.#scrollToPage(start, 'page')  // back to origin (covered by overlay)
+        return new Promise(resolve =>
+            requestAnimationFrame(() => {  // let the restore commit before turning
+                Promise.resolve(dir > 0 ? this.next() : this.prev())
+                    .then(() => resolve(this.page))
+            }))
+    }
+
+    // Get current state for native controller
+    getPageState() {
+        return {
+            page: this.page,
+            pages: this.pages,
+            size: this.size,
+            scrolled: this.scrolled
+        }
+    }
+    // ───── END FOLIATE-PATCH(native-scrub) ─────
+
     // allows one to process rects as if they were LTR and horizontal
     #getRectMapper() {
         if (this.scrolled) {
